@@ -1,0 +1,48 @@
+# Environment & secrets
+.env
+.env.*
+!.env.example
+
+# Virtual environments
+venv/
+.venv/
+env/
+
+# Python cache & build artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+
+# Local RAG vector database & generated CAD exports
+cad_rag_db/
+*.step
+*.stp
+*.glb
+*.stl
+
+# Testing & IDE metadata
+.pytest_cache/
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+# Local media, scratch scripts & temporary doc scrapes
+*.mp4
+*.mp3
+*.srt
+*.pdf
+tmp_build123d_docs/
+Models.txt
+test.py
+
+# Local media, scratch scripts & temporary doc scrapes
+*.mp4
+*.mp3
+*.srt
+*.pdf
+tmp_build123d_docs/
+Models.txt
+test.py
