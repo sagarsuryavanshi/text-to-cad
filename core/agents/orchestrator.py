@@ -2,8 +2,9 @@ import json
 import os
 import re
 import time
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 
+from langgraph.graph import END, START, StateGraph
 from openai import APIStatusError, OpenAI
 
 from core.agents.prompts import (
@@ -12,7 +13,7 @@ from core.agents.prompts import (
     PLANNER_SYSTEM_PROMPT,
     REPAIR_SYSTEM_PROMPT,
 )
-from core.agents.state import CADPipelineState
+from core.agents.state import AgentTraceEvent, CADGraphState, format_trace_log
 from core.cad_engine import execute_and_validate_ocp
 from core.rag_indexer import CADRagIndexer
 
@@ -65,8 +66,24 @@ def parse_json_payload(raw: str) -> dict[str, Any]:
         raise
 
 
+class CADPipelineResult:
+    """Compatibility wrapper matching the interface expected by app.py."""
+
+    def __init__(self, state: CADGraphState):
+        self.state = state
+        self.success: bool = bool(state.get("success", False))
+        self.final_status: str = state.get("final_status", "")
+        self.current_code: str = state.get("current_code", "")
+        self.ocp_result: dict[str, Any] = state.get("ocp_result", {})
+        self.route: str = state.get("route", "fast_path")
+        self.trace: list[AgentTraceEvent] = state.get("trace", [])
+
+    def format_trace_log(self) -> str:
+        return format_trace_log(self.route, self.trace)
+
+
 class MultiAgentCADOrchestrator:
-    """Adaptive multi-agent orchestrator wrapping deterministic RAG + OpenCASCADE tools."""
+    """LangGraph StateGraph orchestrator for adaptive multi-agent parametric CAD generation."""
 
     def __init__(
         self,
@@ -87,6 +104,7 @@ class MultiAgentCADOrchestrator:
         self.auto_fallback_local = auto_fallback_local
         self.max_repair_attempts = max_repair_attempts
         self.max_critic_revisions = max_critic_revisions
+        self.graph = self._build_graph()
 
     def _create_client(self, model_name: str) -> tuple[OpenAI, str]:
         if model_name.startswith("ollama/"):
@@ -139,59 +157,87 @@ class MultiAgentCADOrchestrator:
                 )
             raise
 
-    def classify_complexity(self, user_prompt: str, force_full_pipeline: bool = False) -> str:
-        """Routes simple explicit-dimension prompts to fast-path and complex parts to full 4-agent flow."""
-        if force_full_pipeline:
-            return "full_multi_agent"
+    # ------------------------------------------------------------------
+    # LangGraph Nodes
+    # ------------------------------------------------------------------
 
-        lower = user_prompt.lower()
+    def _node_route(self, state: CADGraphState) -> dict[str, Any]:
+        t0 = time.perf_counter()
+        prompt = state["user_prompt"]
+        force_full = state.get("force_full_pipeline", False)
+
+        lower = prompt.lower()
         words = lower.split()
         numeric_tokens = re.findall(r"\b\d+(?:\.\d+)?\s*(?:mm|cm|in|deg|x)?\b", lower)
         matched_keywords = [kw for kw in COMPLEX_FEATURE_KEYWORDS if kw in lower]
 
-        # Complex if multi-feature keywords appear, prompt is lengthy, or dimensions are underspecified
-        if len(matched_keywords) >= 2 or len(words) >= 24 or len(numeric_tokens) == 0:
-            return "full_multi_agent"
-        return "fast_path"
+        if force_full or len(matched_keywords) >= 2 or len(words) >= 24 or len(numeric_tokens) == 0:
+            route = "full_multi_agent"
+            summary = "Multi-feature/underspecified prompt -> activating CAD Planner + Design Critic."
+        else:
+            route = "fast_path"
+            summary = "Explicit single-part prompt -> using fast-path Coder + OCP Gate."
 
-    def _run_planner_agent(self, state: CADPipelineState) -> None:
+        return {
+            "route": route,
+            "trace": [
+                AgentTraceEvent(
+                    step="route",
+                    agent="Router: Complexity Classifier",
+                    status=route.upper(),
+                    duration_sec=round(time.perf_counter() - t0, 2),
+                    summary=summary,
+                )
+            ],
+        }
+
+    def _node_planner(self, state: CADGraphState) -> dict[str, Any]:
         t0 = time.perf_counter()
         raw, used_model = self._chat(
             model_name=self.planner_model,
             system_prompt=PLANNER_SYSTEM_PROMPT,
-            user_prompt=f"Create an engineering Feature Plan JSON for:\n{state.user_prompt}",
+            user_prompt=f"Create an engineering Feature Plan JSON for:\n{state['user_prompt']}",
             temperature=0.1,
             reasoning_effort="high",
         )
-        elapsed = time.perf_counter() - t0
+        elapsed = round(time.perf_counter() - t0, 2)
         try:
             plan = parse_json_payload(raw)
-            state.feature_plan = plan
             bbox = plan.get("expected_bbox_mm", "N/A")
             steps = len(plan.get("feature_tree", []))
-            state.add_trace(
-                step="plan",
-                agent=f"Agent 1: CAD Planner ({used_model})",
-                status="OK",
-                duration_sec=elapsed,
-                summary=f"Generated {steps}-step feature tree | Expected BBox: {bbox} mm",
-                details=json.dumps(plan, indent=2),
-            )
-        except Exception as e:
-            state.feature_plan = None
-            state.add_trace(
-                step="plan",
-                agent=f"Agent 1: CAD Planner ({used_model})",
-                status="FALLBACK",
-                duration_sec=elapsed,
-                summary=f"Planner JSON parse failed ({e}); continuing directly to Coder.",
-            )
+            return {
+                "feature_plan": plan,
+                "trace": [
+                    AgentTraceEvent(
+                        step="plan",
+                        agent=f"Agent 1: CAD Planner ({used_model})",
+                        status="OK",
+                        duration_sec=elapsed,
+                        summary=f"Generated {steps}-step feature tree | Expected BBox: {bbox} mm",
+                        details=json.dumps(plan, indent=2),
+                    )
+                ],
+            }
+        except Exception as exc:
+            return {
+                "feature_plan": None,
+                "trace": [
+                    AgentTraceEvent(
+                        step="plan",
+                        agent=f"Agent 1: CAD Planner ({used_model})",
+                        status="FALLBACK",
+                        duration_sec=elapsed,
+                        summary=f"Planner JSON parse failed ({exc}); continuing directly to Coder.",
+                    )
+                ],
+            }
 
-    def _retrieve_rag_context(self, state: CADPipelineState) -> None:
+    def _node_rag_lookup(self, state: CADGraphState) -> dict[str, Any]:
         t0 = time.perf_counter()
-        queries = [state.user_prompt]
-        if state.feature_plan:
-            queries.extend(state.feature_plan.get("rag_search_queries", [])[:2])
+        queries = [state["user_prompt"]]
+        plan = state.get("feature_plan")
+        if plan:
+            queries.extend(plan.get("rag_search_queries", [])[:2])
 
         seen_blocks = []
         for q in dict.fromkeys(queries):
@@ -199,34 +245,40 @@ class MultiAgentCADOrchestrator:
             if ctx and ctx not in seen_blocks:
                 seen_blocks.append(ctx)
 
-        state.rag_context = "\n\n".join(seen_blocks)
-        elapsed = time.perf_counter() - t0
-        state.add_trace(
-            step="rag_lookup",
-            agent="Tool: ChromaDB RAG Retriever",
-            status="OK",
-            duration_sec=elapsed,
-            summary=f"Retrieved context across {len(seen_blocks)} feature query block(s).",
-        )
+        return {
+            "rag_context": "\n\n".join(seen_blocks),
+            "trace": [
+                AgentTraceEvent(
+                    step="rag_lookup",
+                    agent="Tool: ChromaDB RAG Retriever",
+                    status="OK",
+                    duration_sec=round(time.perf_counter() - t0, 2),
+                    summary=f"Retrieved context across {len(seen_blocks)} feature query block(s).",
+                )
+            ],
+        }
 
-    def _run_coder_agent(self, state: CADPipelineState, revision_note: str = "") -> None:
+    def _node_coder(self, state: CADGraphState) -> dict[str, Any]:
         t0 = time.perf_counter()
+        plan = state.get("feature_plan")
+        revision_note = state.get("critique_feedback", "")
+
         plan_section = (
-            f"### APPROVED ENGINEERING FEATURE PLAN:\n{json.dumps(state.feature_plan, indent=2)}\n\n"
-            if state.feature_plan
+            f"### APPROVED ENGINEERING FEATURE PLAN:\n{json.dumps(plan, indent=2)}\n\n"
+            if plan
             else ""
         )
         revision_section = (
             f"### DESIGN CRITIC REVISION FEEDBACK:\n{revision_note}\n\n"
-            f"### PREVIOUS CODE TO REVISE:\n{state.current_code}\n\n"
+            f"### PREVIOUS CODE TO REVISE:\n{state.get('current_code', '')}\n\n"
             if revision_note
             else ""
         )
         user_msg = (
-            f"{state.rag_context}\n\n"
+            f"{state.get('rag_context', '')}\n\n"
             f"{plan_section}"
             f"{revision_section}"
-            f"### USER REQUEST:\nCreate a parametric 3D CAD model in build123d for: {state.user_prompt}"
+            f"### USER REQUEST:\nCreate a parametric 3D CAD model in build123d for: {state['user_prompt']}"
         )
         raw, used_model = self._chat(
             model_name=self.coder_model,
@@ -234,21 +286,70 @@ class MultiAgentCADOrchestrator:
             user_prompt=user_msg,
             temperature=0.1,
         )
-        state.current_code = strip_code_fences(raw)
-        elapsed = time.perf_counter() - t0
-        state.add_trace(
-            step="synthesize_code",
-            agent=f"Agent 2: Parametric Coder ({used_model})",
-            status="OK",
-            duration_sec=elapsed,
-            summary=f"Generated {len(state.current_code.splitlines())} lines of build123d code.",
-        )
+        code = strip_code_fences(raw)
+        return {
+            "current_code": code,
+            "repair_attempts": 0,  # Reset inner repair counter for this synthesis pass
+            "critique_feedback": "",
+            "trace": [
+                AgentTraceEvent(
+                    step="synthesize_code",
+                    agent=f"Agent 2: Parametric Coder ({used_model})",
+                    status="OK",
+                    duration_sec=round(time.perf_counter() - t0, 2),
+                    summary=f"Generated {len(code.splitlines())} lines of build123d code.",
+                )
+            ],
+        }
 
-    def _run_repair_agent(self, state: CADPipelineState, kernel_error: str, attempt: int) -> None:
+    def _node_ocp_gate(self, state: CADGraphState) -> dict[str, Any]:
         t0 = time.perf_counter()
+        attempt = state.get("repair_attempts", 0) + 1
+        result = execute_and_validate_ocp(state["current_code"])
+        elapsed = round(time.perf_counter() - t0, 2)
+
+        if result["success"]:
+            dx, dy, dz = result["bbox"]
+            return {
+                "ocp_result": result,
+                "ocp_passed": True,
+                "trace": [
+                    AgentTraceEvent(
+                        step=f"ocp_validate_{attempt}",
+                        agent="Tool: OpenCASCADE B-Rep Gate",
+                        status="PASS",
+                        duration_sec=elapsed,
+                        summary=(
+                            f"Manifold solid verified | Vol: {result['volume']} mm³ | "
+                            f"BBox: {dx} × {dy} × {dz} mm"
+                        ),
+                    )
+                ],
+            }
+
+        err = result.get("error", "Unknown OpenCASCADE validation error")
+        return {
+            "ocp_result": result,
+            "ocp_passed": False,
+            "trace": [
+                AgentTraceEvent(
+                    step=f"ocp_validate_{attempt}",
+                    agent="Tool: OpenCASCADE B-Rep Gate",
+                    status="FAIL",
+                    duration_sec=elapsed,
+                    summary=err.splitlines()[0][:120],
+                )
+            ],
+        }
+
+    def _node_repair(self, state: CADGraphState) -> dict[str, Any]:
+        t0 = time.perf_counter()
+        attempt = state.get("repair_attempts", 0) + 1
+        kernel_error = state.get("ocp_result", {}).get("error", "Unknown OpenCASCADE error")
         error_docs = self.rag.format_prompt_context(kernel_error, top_k=2)
+
         user_msg = (
-            f"### FAILING PYTHON SCRIPT:\n{state.current_code}\n\n"
+            f"### FAILING PYTHON SCRIPT:\n{state['current_code']}\n\n"
             f"### OPENCASCADE / PYTHON KERNEL ERROR:\n{kernel_error}\n\n"
             f"### RELEVANT BUILD123D REFERENCE DOCS:\n{error_docs}\n\n"
             "Fix the script and return ONLY valid executable Python code."
@@ -259,27 +360,31 @@ class MultiAgentCADOrchestrator:
             user_prompt=user_msg,
             temperature=0.1,
         )
-        state.current_code = strip_code_fences(raw)
-        elapsed = time.perf_counter() - t0
-        state.add_trace(
-            step=f"repair_{attempt}",
-            agent=f"Agent 3: Kernel Inspector & Repair ({used_model})",
-            status="PATCHED",
-            duration_sec=elapsed,
-            summary=f"Patched script after kernel error: {kernel_error.splitlines()[0][:100]}",
-        )
+        patched_code = strip_code_fences(raw)
+        return {
+            "current_code": patched_code,
+            "repair_attempts": attempt,
+            "trace": [
+                AgentTraceEvent(
+                    step=f"repair_{attempt}",
+                    agent=f"Agent 3: Kernel Inspector & Repair ({used_model})",
+                    status="PATCHED",
+                    duration_sec=round(time.perf_counter() - t0, 2),
+                    summary=f"Patched script after kernel error: {kernel_error.splitlines()[0][:100]}",
+                )
+            ],
+        }
 
-    def _check_bbox_deviation(self, state: CADPipelineState) -> tuple[bool, str]:
-        """Deterministic <5ms check comparing actual BBox against Planner expected_bbox_mm."""
-        if not state.feature_plan or "expected_bbox_mm" not in state.feature_plan:
+    def _check_bbox_deviation(self, state: CADGraphState) -> tuple[bool, str]:
+        plan = state.get("feature_plan")
+        if not plan or "expected_bbox_mm" not in plan:
             return True, "No expected_bbox_mm constraint specified."
 
-        expected = state.feature_plan["expected_bbox_mm"]
-        actual = state.ocp_result.get("bbox")
+        expected = plan["expected_bbox_mm"]
+        actual = state.get("ocp_result", {}).get("bbox")
         if not actual or len(expected) != 3 or len(actual) != 3:
             return True, "BBox comparison skipped."
 
-        # Compare sorted extents to tolerate XY orientation swaps while catching scale/height bugs
         exp_sorted = sorted(float(v) for v in expected)
         act_sorted = sorted(float(v) for v in actual)
         mismatches = []
@@ -292,34 +397,40 @@ class MultiAgentCADOrchestrator:
             return False, "Bounding box deviation detected: " + "; ".join(mismatches)
         return True, f"Actual BBox {actual} matches expected {expected} within tolerance."
 
-    def _run_critic_agent(self, state: CADPipelineState) -> tuple[bool, str]:
+    def _node_critic(self, state: CADGraphState) -> dict[str, Any]:
         t0 = time.perf_counter()
         bbox_ok, bbox_msg = self._check_bbox_deviation(state)
 
-        # Fast-path: if deterministic BBox passes and route is fast_path, skip LLM critic call
-        if bbox_ok and state.route == "fast_path":
-            state.add_trace(
-                step="critic_gate",
-                agent="Agent 4: Design Critic (Deterministic Check)",
-                status="PASS",
-                duration_sec=time.perf_counter() - t0,
-                summary=bbox_msg,
-            )
-            return True, ""
+        if bbox_ok and state.get("route") == "fast_path":
+            return {
+                "critic_passed": True,
+                "critique_feedback": "",
+                "trace": [
+                    AgentTraceEvent(
+                        step="critic_gate",
+                        agent="Agent 4: Design Critic (Deterministic Check)",
+                        status="PASS",
+                        duration_sec=round(time.perf_counter() - t0, 2),
+                        summary=bbox_msg,
+                    )
+                ],
+            }
 
+        ocp = state.get("ocp_result", {})
         telemetry = {
-            "bbox_mm": state.ocp_result.get("bbox"),
-            "volume_mm3": state.ocp_result.get("volume"),
-            "solids": state.ocp_result.get("solids"),
-            "faces": state.ocp_result.get("faces"),
-            "edges": state.ocp_result.get("edges"),
+            "bbox_mm": ocp.get("bbox"),
+            "volume_mm3": ocp.get("volume"),
+            "solids": ocp.get("solids"),
+            "faces": ocp.get("faces"),
+            "edges": ocp.get("edges"),
             "deterministic_bbox_check": bbox_msg,
         }
+        plan = state.get("feature_plan")
         user_msg = (
-            f"### USER PROMPT:\n{state.user_prompt}\n\n"
-            f"### FEATURE PLAN:\n{json.dumps(state.feature_plan, indent=2) if state.feature_plan else 'N/A'}\n\n"
+            f"### USER PROMPT:\n{state['user_prompt']}\n\n"
+            f"### FEATURE PLAN:\n{json.dumps(plan, indent=2) if plan else 'N/A'}\n\n"
             f"### OPENCASCADE TELEMETRY:\n{json.dumps(telemetry, indent=2)}\n\n"
-            f"### GENERATED CODE:\n{state.current_code}"
+            f"### GENERATED CODE:\n{state['current_code']}"
         )
         raw, used_model = self._chat(
             model_name=self.critic_model,
@@ -327,131 +438,149 @@ class MultiAgentCADOrchestrator:
             user_prompt=user_msg,
             temperature=0.0,
         )
-        elapsed = time.perf_counter() - t0
+        elapsed = round(time.perf_counter() - t0, 2)
+
         try:
             verdict_data = parse_json_payload(raw)
             verdict = str(verdict_data.get("verdict", "PASS")).upper()
             instructions = str(verdict_data.get("revision_instructions", "")).strip()
             issues = verdict_data.get("issues", [])
             if verdict == "REVISE" and instructions:
-                state.add_trace(
-                    step="critic_gate",
-                    agent=f"Agent 4: Design Critic ({used_model})",
-                    status="REVISE",
-                    duration_sec=elapsed,
-                    summary="; ".join(issues) or "Geometric defect flagged.",
-                    details=instructions,
-                )
-                return False, instructions
+                return {
+                    "critic_passed": False,
+                    "critique_feedback": instructions,
+                    "critic_revisions": state.get("critic_revisions", 0) + 1,
+                    "trace": [
+                        AgentTraceEvent(
+                            step="critic_gate",
+                            agent=f"Agent 4: Design Critic ({used_model})",
+                            status="REVISE",
+                            duration_sec=elapsed,
+                            summary="; ".join(issues) or "Geometric defect flagged.",
+                            details=instructions,
+                        )
+                    ],
+                }
 
-            state.add_trace(
-                step="critic_gate",
-                agent=f"Agent 4: Design Critic ({used_model})",
-                status="PASS",
-                duration_sec=elapsed,
-                summary=f"Verified geometry & feature completeness ({bbox_msg}).",
-            )
-            return True, ""
-        except Exception:
-            # Do not block a valid B-Rep solid if critic JSON formatting fails
-            state.add_trace(
-                step="critic_gate",
-                agent=f"Agent 4: Design Critic ({used_model})",
-                status="PASS (Fallback)",
-                duration_sec=elapsed,
-                summary="B-Rep valid; skipped malformed critic JSON.",
-            )
-            return True, ""
-
-    def run(self, user_prompt: str, force_full_pipeline: bool = False) -> CADPipelineState:
-        state = CADPipelineState(user_prompt=user_prompt.strip())
-
-        # Step 0: Complexity Router
-        t0 = time.perf_counter()
-        state.route = self.classify_complexity(state.user_prompt, force_full_pipeline=force_full_pipeline)
-        state.add_trace(
-            step="route",
-            agent="Router: Complexity Classifier",
-            status=state.route.upper(),
-            duration_sec=time.perf_counter() - t0,
-            summary=(
-                "Multi-feature/underspecified prompt -> activating CAD Planner + Design Critic."
-                if state.route == "full_multi_agent"
-                else "Explicit single-part prompt -> using fast-path Coder + OCP Gate."
-            ),
-        )
-
-        # Step 1: CAD Planner (only on full_multi_agent route)
-        if state.route == "full_multi_agent":
-            self._run_planner_agent(state)
-
-        # Step 2: ChromaDB RAG Tool
-        self._retrieve_rag_context(state)
-
-        # Step 3: Parametric Coder + OpenCASCADE Gate + Kernel Repair + Design Critic
-        revision_note = ""
-        for rev_cycle in range(self.max_critic_revisions + 1):
-            self._run_coder_agent(state, revision_note=revision_note)
-
-            # Inner B-Rep validation & self-healing repair loop
-            ocp_passed = False
-            for attempt in range(1, self.max_repair_attempts + 1):
-                t_val = time.perf_counter()
-                result = execute_and_validate_ocp(state.current_code)
-                state.ocp_result = result
-                val_elapsed = time.perf_counter() - t_val
-
-                if result["success"]:
-                    dx, dy, dz = result["bbox"]
-                    state.add_trace(
-                        step=f"ocp_validate_{attempt}",
-                        agent="Tool: OpenCASCADE B-Rep Gate",
+            return {
+                "critic_passed": True,
+                "critique_feedback": "",
+                "trace": [
+                    AgentTraceEvent(
+                        step="critic_gate",
+                        agent=f"Agent 4: Design Critic ({used_model})",
                         status="PASS",
-                        duration_sec=val_elapsed,
-                        summary=(
-                            f"Manifold solid verified | Vol: {result['volume']} mm³ | "
-                            f"BBox: {dx} × {dy} × {dz} mm"
-                        ),
+                        duration_sec=elapsed,
+                        summary=f"Verified geometry & feature completeness ({bbox_msg}).",
                     )
-                    ocp_passed = True
-                    break
+                ],
+            }
+        except Exception:
+            return {
+                "critic_passed": True,
+                "critique_feedback": "",
+                "trace": [
+                    AgentTraceEvent(
+                        step="critic_gate",
+                        agent=f"Agent 4: Design Critic ({used_model})",
+                        status="PASS (Fallback)",
+                        duration_sec=elapsed,
+                        summary="B-Rep valid; skipped malformed critic JSON.",
+                    )
+                ],
+            }
 
-                err = result.get("error", "Unknown OpenCASCADE validation error")
-                state.add_trace(
-                    step=f"ocp_validate_{attempt}",
-                    agent="Tool: OpenCASCADE B-Rep Gate",
-                    status="FAIL",
-                    duration_sec=val_elapsed,
-                    summary=err.splitlines()[0][:120],
-                )
-                if attempt < self.max_repair_attempts:
-                    state.repair_attempts += 1
-                    self._run_repair_agent(state, kernel_error=err, attempt=attempt)
-
-            if not ocp_passed:
-                state.success = False
-                state.final_status = (
-                    f"Failed OpenCASCADE B-Rep validation after {self.max_repair_attempts} attempt(s): "
-                    f"{state.ocp_result.get('error', 'Unknown error')}"
-                )
-                return state
-
-            # Step 4: Design Critic Gate
-            critic_passed, feedback = self._run_critic_agent(state)
-            if critic_passed or rev_cycle >= self.max_critic_revisions:
-                state.success = True
-                dx, dy, dz = state.ocp_result["bbox"]
-                state.final_status = (
-                    f"Success ({state.route}) | "
-                    f"Vol: {state.ocp_result['volume']} mm³ | "
+    def _node_finalize(self, state: CADGraphState) -> dict[str, Any]:
+        ocp = state.get("ocp_result", {})
+        if state.get("ocp_passed"):
+            dx, dy, dz = ocp["bbox"]
+            return {
+                "success": True,
+                "final_status": (
+                    f"Success ({state.get('route', 'fast_path')}) | "
+                    f"Vol: {ocp['volume']} mm³ | "
                     f"BBox: {dx} × {dy} × {dz} mm | "
-                    f"Solids: {state.ocp_result['solids']}, "
-                    f"Faces: {state.ocp_result['faces']}, "
-                    f"Edges: {state.ocp_result['edges']}"
-                )
-                return state
+                    f"Solids: {ocp['solids']}, "
+                    f"Faces: {ocp['faces']}, "
+                    f"Edges: {ocp['edges']}"
+                ),
+            }
 
-            state.critic_revisions += 1
-            revision_note = feedback
+        return {
+            "success": False,
+            "final_status": (
+                f"Failed OpenCASCADE B-Rep validation after {self.max_repair_attempts} attempt(s): "
+                f"{ocp.get('error', 'Unknown error')}"
+            ),
+        }
 
-        return state
+    # ------------------------------------------------------------------
+    # Conditional Edge Routers
+    # ------------------------------------------------------------------
+
+    def _edge_after_route(self, state: CADGraphState) -> Literal["planner", "rag_lookup"]:
+        return "planner" if state.get("route") == "full_multi_agent" else "rag_lookup"
+
+    def _edge_after_ocp_gate(self, state: CADGraphState) -> Literal["critic", "repair", "finalize"]:
+        if state.get("ocp_passed"):
+            return "critic"
+        # repair_attempts counts completed repair runs; allow up to (max_repair_attempts - 1) patches
+        if state.get("repair_attempts", 0) < (self.max_repair_attempts - 1):
+            return "repair"
+        return "finalize"
+
+    def _edge_after_critic(self, state: CADGraphState) -> Literal["coder", "finalize"]:
+        if not state.get("critic_passed") and state.get("critic_revisions", 0) <= self.max_critic_revisions:
+            return "coder"
+        return "finalize"
+
+    # ------------------------------------------------------------------
+    # Graph Compilation & Public Entrypoint
+    # ------------------------------------------------------------------
+
+    def _build_graph(self):
+        builder = StateGraph(CADGraphState)
+
+        builder.add_node("route", self._node_route)
+        builder.add_node("planner", self._node_planner)
+        builder.add_node("rag_lookup", self._node_rag_lookup)
+        builder.add_node("coder", self._node_coder)
+        builder.add_node("ocp_gate", self._node_ocp_gate)
+        builder.add_node("repair", self._node_repair)
+        builder.add_node("critic", self._node_critic)
+        builder.add_node("finalize", self._node_finalize)
+
+        builder.add_edge(START, "route")
+        builder.add_conditional_edges(
+            "route",
+            self._edge_after_route,
+            {"planner": "planner", "rag_lookup": "rag_lookup"},
+        )
+        builder.add_edge("planner", "rag_lookup")
+        builder.add_edge("rag_lookup", "coder")
+        builder.add_edge("coder", "ocp_gate")
+        builder.add_conditional_edges(
+            "ocp_gate",
+            self._edge_after_ocp_gate,
+            {"critic": "critic", "repair": "repair", "finalize": "finalize"},
+        )
+        builder.add_edge("repair", "ocp_gate")
+        builder.add_conditional_edges(
+            "critic",
+            self._edge_after_critic,
+            {"coder": "coder", "finalize": "finalize"},
+        )
+        builder.add_edge("finalize", END)
+
+        return builder.compile()
+
+    def run(self, user_prompt: str, force_full_pipeline: bool = False) -> CADPipelineResult:
+        initial_state: CADGraphState = {
+            "user_prompt": user_prompt.strip(),
+            "force_full_pipeline": force_full_pipeline,
+            "repair_attempts": 0,
+            "critic_revisions": 0,
+            "trace": [],
+        }
+        final_state = self.graph.invoke(initial_state)
+        return CADPipelineResult(final_state)

@@ -1,8 +1,9 @@
-from core.agents.orchestrator import MultiAgentCADOrchestrator
-from core.agents.state import AgentTraceEvent, CADPipelineState
+from core.agents.orchestrator import CADPipelineResult, MultiAgentCADOrchestrator
+from core.agents.state import AgentTraceEvent, CADGraphState
 
 __all__ = [
     "AgentTraceEvent",
-    "CADPipelineState",
+    "CADGraphState",
+    "CADPipelineResult",
     "MultiAgentCADOrchestrator",
 ]
