@@ -47,3 +47,4 @@ tmp_build123d_docs/
 Models.txt
 test.py
 node_modules/
+*.tsbuildinfo
