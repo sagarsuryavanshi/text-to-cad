@@ -1,0 +1,81 @@
+syntax = "proto3";
+
+package cad;
+
+service CADService {
+  rpc GenerateCAD (GenerateRequest) returns (stream GenerateEvent);
+  rpc ValidateCode (ValidateRequest) returns (ValidateResponse);
+  rpc ApproveRag (ApproveRagRequest) returns (ApproveRagResponse);
+}
+
+message GenerateRequest {
+  string prompt = 1;
+  string planner_model = 2;
+  string coder_model = 3;
+  string critic_model = 4;
+  bool force_full_pipeline = 5;
+  bool auto_fallback_local = 6;
+  string api_key = 7;
+}
+
+message TraceEvent {
+  string step = 1;
+  string agent = 2;
+  string status = 3;
+  double duration_sec = 4;
+  string summary = 5;
+  string details = 6;
+}
+
+message GenerateResult {
+  bool success = 1;
+  string final_status = 2;
+  string code = 3;
+  string route = 4;
+  string artifact_id = 5;
+  string glb_url = 6;
+  string step_url = 7;
+  double volume = 8;
+  repeated double bbox = 9;
+  int32 solids = 10;
+  int32 faces = 11;
+  int32 edges = 12;
+  string trace_log = 13;
+  string error = 14;
+}
+
+message GenerateEvent {
+  string event_type = 1; // "trace" | "result" | "error"
+  TraceEvent trace = 2;
+  GenerateResult result = 3;
+  string error_message = 4;
+}
+
+message ValidateRequest {
+  string code = 1;
+}
+
+message ValidateResponse {
+  bool success = 1;
+  string error = 2;
+  string artifact_id = 3;
+  string glb_url = 4;
+  string step_url = 5;
+  double volume = 6;
+  repeated double bbox = 7;
+  int32 solids = 8;
+  int32 faces = 9;
+  int32 edges = 10;
+}
+
+message ApproveRagRequest {
+  string prompt = 1;
+  string code = 2;
+  double volume_mm3 = 3;
+}
+
+message ApproveRagResponse {
+  bool success = 1;
+  string doc_id = 2;
+  string message = 3;
+}
